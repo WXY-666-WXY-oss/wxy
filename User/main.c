@@ -28,16 +28,17 @@
 #define DEMO_SOS          3
 #define DEMO_BEEP_TIM     4
 #define DEMO_KB_BEEP_TIM  5   /* 本次新增：复位常响常亮 / K1灭LED / K2间断响 */
+#define DEMO_USART_ECHO   6   /* 追加示例6：USART1 115200 中断回显（task06 实验） */
 
 #ifndef DEMO_SELECT
-#define DEMO_SELECT     DEMO_KB_BEEP_TIM   /* <== 在这里选择要运行的示例 */
+#define DEMO_SELECT     DEMO_USART_ECHO   /* <== 在这里选择要运行的示例 */
 #endif
 /*----------------------------------------------------------------------*/
 
 #if (DEMO_SELECT != DEMO_KEY) && (DEMO_SELECT != DEMO_RGB) && \
     (DEMO_SELECT != DEMO_SOS) && (DEMO_SELECT != DEMO_BEEP_TIM) && \
-    (DEMO_SELECT != DEMO_KB_BEEP_TIM)
-#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM 之一"
+    (DEMO_SELECT != DEMO_KB_BEEP_TIM) && (DEMO_SELECT != DEMO_USART_ECHO)
+#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO 之一"
 #endif
 
 
@@ -293,3 +294,109 @@ int main(void)
     }
 }
 #endif /* DEMO_KB_BEEP_TIM */
+
+
+/*======================================================================*
+ * 示例 6（追加）：USART1 RXNE 中断回显  —— task06-usart-echo
+ *
+ *   硬件：野火指南者 STM32F103ZE，USART1 = PA9(TX) / PA10(RX)
+ *   参数：115200 - 8 - N - 1，APB2=72MHz，BRR=0x0271
+ *   功能：
+ *     1. 上电复位后通过串口发送一次三行 banner（只发一次，不循环）；
+ *     2. PC 发任意字符，MCU 在 RXNE 中断中原样回显；
+ *     3. KEY1(PA0) 翻转 RGB LED 亮/灭；
+ *     4. KEY2(PC13) 翻转蜂鸣器响/停（保留 task05 功能）。
+ *
+ *   注意：PA9/PA10 在 GPIOA->CRH 中的配置位 ——
+ *         PA9 对应 bits[7:4]，PA10 对应 bits[8:11]。
+ *         0x4B<<4 表示 PA9=0xB(复用推挽输出 TX)、PA10=0x4(浮空输入 RX)。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_USART_ECHO)
+
+/* 查询方式发送一个字符串（阻塞等待 TXE 置位） */
+static void USART1_SendString(const char *str)
+{
+    while (*str)
+    {
+        while (!(USART1->SR & USART_SR_TXE)) { }
+        USART1->DR = (uint16_t)(*str++);
+    }
+}
+
+/* USART1 初始化：PA9=TX / PA10=RX, 115200-8N1, 使能 RXNE 中断 */
+static void USART1_Init_115200(void)
+{
+    /* 1. 时钟：GPIOA + AFIO + USART1（均挂 APB2） */
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_USART1EN;
+
+    /* 2. PA9(TX): 复用推挽输出 50MHz -> 0xB
+          PA10(RX): 浮空输入          -> 0x4
+          CRH 中 PA9(pin9) 占 bits[7:4]，PA10(pin10) 占 bits[11:8] */
+    GPIOA->CRH &= ~((uint32_t)0xFF << 4);
+    GPIOA->CRH |=  ((uint32_t)0x4B << 4);   /* PA9=0xB(TX), PA10=0x4(RX) */
+
+    /* 3. 波特率：72MHz / 115200 = 39.0625 -> DIV mantissa=39(0x27) frac=1 -> 0x271 */
+    USART1->BRR = (uint16_t)0x0271;
+
+    /* 4. CR1: UE | TE | RE | RXNEIE */
+    USART1->CR1 = (uint16_t)(USART_CR1_UE | USART_CR1_TE |
+                             USART_CR1_RE | USART_CR1_RXNEIE);
+
+    /* 5. NVIC：使能 USART1 中断 */
+    {
+        NVIC_InitTypeDef NVIC_InitStructure;
+        NVIC_InitStructure.NVIC_IRQChannel = USART1_IRQn;
+        NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;
+        NVIC_InitStructure.NVIC_IRQChannelSubPriority = 1;
+        NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+        NVIC_Init(&NVIC_InitStructure);
+    }
+}
+
+int main(void)
+{
+    uint8_t led_on = 0u;
+    uint8_t beep_on = 0u;
+
+    LED_GPIO_Config();
+    BEEP_GPIO_Config();
+    KEY_GPIO_Config();
+
+    LED_RGB(1, 1, 1);       /* RGB 全亮 */
+    BEEP_ALL_OFF();         /* 蜂鸣器关 */
+
+    /* 串口初始化 + 上电只发一次的 banner */
+    USART1_Init_115200();
+    USART1_SendString("\r\n=== Task06 USART1 RXNE interrupt echo ===\r\n");
+    USART1_SendString("Baud 115200 8-N-1. Type a char, MCU echoes it back.\r\n");
+    USART1_SendString("KEY1 toggles LED, KEY2 toggles BEEP (task05 kept).\r\n");
+
+    while (1)
+    {
+        if (KEY1_PressEvent())          /* KEY1：翻转 LED 亮/灭 */
+        {
+            led_on = (uint8_t)!led_on;
+            LED_RGB(led_on, led_on, led_on);
+        }
+
+        if (KEY2_PressEvent())          /* KEY2：翻转蜂鸣器响/停 */
+        {
+            beep_on = (uint8_t)!beep_on;
+            if (beep_on) { BEEP_ALL_ON(); }
+            else         { BEEP_ALL_OFF(); }
+        }
+    }
+}
+
+/* USART1 接收中断：读 DR 清 RXNE，原样写回 DR 完成回显 */
+void USART1_IRQHandler(void)
+{
+    uint16_t ch;
+    if (USART1->SR & USART_SR_RXNE)
+    {
+        ch = (uint16_t)(USART1->DR & (uint16_t)0x00FF);  /* 读 DR 自动清 RXNE */
+        USART1->DR = ch;                                  /* 回显收到的字符 */
+    }
+}
+
+#endif /* DEMO_USART_ECHO */
