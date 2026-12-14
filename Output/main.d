@@ -28,5 +28,8 @@
 ..\..\output\main.o: ..\..\Libraries\FWlib\inc\stm32f10x_usart.h
 ..\..\output\main.o: ..\..\Libraries\FWlib\inc\stm32f10x_wwdg.h
 ..\..\output\main.o: ..\..\Libraries\FWlib\inc\misc.h
+..\..\output\main.o: ..\..\User\bsp_led.h
 ..\..\output\main.o: ..\..\User\bsp_beep.h
+..\..\output\main.o: ..\..\User\bsp_key.h
+..\..\output\main.o: ..\..\User\bsp_tim.h
 ..\..\output\main.o: ..\..\User\bsp_delay.h

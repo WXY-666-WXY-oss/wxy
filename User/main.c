@@ -1,18 +1,156 @@
 /******************************************************************************
   * @file     main.c
-  * @brief    SOS 求救信号蜂鸣器（标准摩尔斯电码 ... --- ...）
-  * @note     标准摩尔斯时序（1 个时间单位 = 100ms）：
-  *             点   = 1 单位 (100ms)
-  *             划   = 3 单位 (300ms)
-  *             符号间隔 = 1 单位 (100ms)
-  *             字母间隔 = 3 单位 (300ms)
-  *             单词间隔 = 7 单位 (700ms)
-  *           音调：约 2.5kHz 方波（半周期 200us），无源/有源蜂鸣器都能响
-  *           引脚：同时驱动 PA8(指南者) 和 PC0(霸道)，兼容两种野火板
+  * @brief    五个示例合并版 —— 通过顶部的 DEMO_SELECT 宏选择运行哪一个
+  *
+  *   DEMO_KEY          原 key.c   —— K1/K2 双按钮 + RGB + TIM2 间断蜂鸣
+  *   DEMO_RGB          原 rgb.c   —— RGB 七色流水灯
+  *   DEMO_SOS          原 sos.c   —— 摩尔斯 SOS 求救蜂鸣
+  *   DEMO_BEEP_TIM     原 main.c  —— TIM2 1ms 中断驱动的间断蜂鸣
+  *   DEMO_KB_BEEP_TIM  【新增示例5】复位常响常亮 / K1灭LED / K2间断响(定时器)
+  *
+  * 用法：修改下面的 DEMO_SELECT 宏，只重新编译 main.c 即可切换示例。
+  *      本文件同一时刻只编译一个 main()，不会产生多重定义。
+  *      原 key.c / rgb.c / sos.c 保留在磁盘作为备份，不参与工程编译。
+  *
+  * 说明：示例 5 为本次新增，仅使用工程已有的 bsp_led / bsp_beep / bsp_key /
+  *      bsp_tim 接口实现，未改动本文件夹中的任何其他文件。
   ******************************************************************************/
 #include "stm32f10x.h"
+#include "bsp_led.h"
 #include "bsp_beep.h"
+#include "bsp_key.h"
+#include "bsp_tim.h"
 #include "bsp_delay.h"
+
+/*---------------------- 示例选择：改这一行即可切换 ----------------------*/
+#define DEMO_KEY          1
+#define DEMO_RGB          2
+#define DEMO_SOS          3
+#define DEMO_BEEP_TIM     4
+#define DEMO_KB_BEEP_TIM  5   /* 本次新增：复位常响常亮 / K1灭LED / K2间断响 */
+
+#ifndef DEMO_SELECT
+#define DEMO_SELECT     DEMO_KB_BEEP_TIM   /* <== 在这里选择要运行的示例 */
+#endif
+/*----------------------------------------------------------------------*/
+
+#if (DEMO_SELECT != DEMO_KEY) && (DEMO_SELECT != DEMO_RGB) && \
+    (DEMO_SELECT != DEMO_SOS) && (DEMO_SELECT != DEMO_BEEP_TIM) && \
+    (DEMO_SELECT != DEMO_KB_BEEP_TIM)
+#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM 之一"
+#endif
+
+
+/*======================================================================*
+ * 示例 1：原 key.c
+ *   野火「指南者」—— K1 / K2 双按钮 + TIM2 中断驱动的间断蜂鸣器
+ *
+ *   1. 按下 RESET（NRST）复位后：
+ *        RGB 三个 LED 常亮；
+ *        蜂鸣器由 TIM2 更新中断控制，响 500 ms / 停 500 ms 循环间断发声。
+ *   2. 按下 K1（KEY1，PA0）：LED 全部熄灭（蜂鸣器不受影响，继续间断响）。
+ *   3. 按下 K2（KEY2，PC13）：蜂鸣器彻底停止，TIM2 中断不再把它打开
+ *      （LED 不受影响）。
+ *
+ *   节奏修改：改 bsp_tim.h 中的 BEEP_ON_MS / BEEP_OFF_MS 即可。
+ *   注意：按键消抖仍用空循环，不依赖 bsp_delay.c（SysTick）。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_KEY)
+int main(void)
+{
+    /* 各模块自初始化 */
+    LED_GPIO_Config();
+    BEEP_GPIO_Config();
+    KEY_GPIO_Config();
+
+    /* 复位后初始状态：RGB 全亮 + 蜂鸣器间断响 */
+    LED_RGB(1, 1, 1);
+    BEEP_TIM_Interrupt_Config();     /* TIM2 1ms 中断，启动 500ms 响 / 500ms 停 */
+
+    /* 一个主循环同时轮询两个按键，互不干扰 */
+    while (1)
+    {
+        if (KEY1_PressEvent())       /* K1：只灭 LED */
+        {
+            LED_RGB(0, 0, 0);
+        }
+
+        if (KEY2_PressEvent())       /* K2：彻底关蜂鸣器（中断不再打开） */
+        {
+            BEEP_TIM_BeepStop();
+        }
+    }
+}
+#endif /* DEMO_KEY */
+
+
+/*======================================================================*
+ * 示例 2：原 rgb.c
+ *   RGB 三色 LED 循环点亮：红 -> 绿 -> 蓝 -> 黄 -> 品红 -> 青 -> 白
+ *
+ *   注：原文件里的简易毫秒延时改名为 RGB_Delay_ms，
+ *       避免与 bsp_delay.h 中声明的 Delay_ms 重名冲突，逻辑完全不变。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_RGB)
+
+/* 简易毫秒级延时（72MHz 主频下粗略延时；精确场合请用 SysTick） */
+static void RGB_Delay_ms(uint32_t ms)
+{
+    volatile uint32_t i;
+    while (ms--)
+    {
+        for (i = 0; i < 7200; i++)
+        {
+            __NOP();
+        }
+    }
+}
+
+int main(void)
+{
+    LED_GPIO_Config();
+
+    while (1)
+    {
+        LED_RGB(1, 0, 0);   /* 红 */
+        RGB_Delay_ms(1000);
+
+        LED_RGB(0, 1, 0);   /* 绿 */
+        RGB_Delay_ms(1000);
+
+        LED_RGB(0, 0, 1);   /* 蓝 */
+        RGB_Delay_ms(1000);
+
+        LED_RGB(1, 1, 0);   /* 红 + 绿 -> 黄色 */
+        RGB_Delay_ms(1000);
+
+        LED_RGB(1, 0, 1);   /* 红 + 蓝 -> 品红 */
+        RGB_Delay_ms(1000);
+
+        LED_RGB(0, 1, 1);   /* 绿 + 蓝 -> 青色 */
+        RGB_Delay_ms(1000);
+
+        LED_RGB(1, 1, 1);   /* 红 + 绿 + 蓝 -> 白色 */
+        RGB_Delay_ms(1000);
+    }
+}
+#endif /* DEMO_RGB */
+
+
+/*======================================================================*
+ * 示例 3：原 sos.c
+ *   SOS 求救信号蜂鸣器（标准摩尔斯电码 ... --- ...）
+ *
+ *   标准摩尔斯时序（1 个时间单位 = 100ms）：
+ *       点   = 1 单位 (100ms)
+ *       划   = 3 单位 (300ms)
+ *       符号间隔 = 1 单位 (100ms)
+ *       字母间隔 = 3 单位 (300ms)
+ *       单词间隔 = 7 单位 (700ms)
+ *   音调：约 2.5kHz 方波（半周期 200us），无源/有源蜂鸣器都能响
+ *   引脚：同时驱动 PA8(指南者) 和 PC0(霸道)，兼容两种野火板
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_SOS)
 
 /* 标准摩尔斯时间单位 */
 #define UNIT_MS          100U
@@ -70,3 +208,88 @@ int main(void)
         Delay_ms(WORD_GAP_MS);       /* 一轮结束，停 700ms 再循环 */
     }
 }
+#endif /* DEMO_SOS */
+
+
+/*======================================================================*
+ * 示例 4：原 main.c
+ *   蜂鸣器间断发声 —— 使用 TIM2 更新中断控制
+ *
+ *   原先的 SOS 程序靠软件延时产生节奏，现在改为硬件定时器中断：
+ *     TIM2 每 1 ms 中断一次，在中断服务程序里切换蜂鸣器，
+ *     实现 "响 500 ms -> 停 500 ms" 的间断效果。
+ *     节奏可在 bsp_tim.h 中修改 BEEP_ON_MS / BEEP_OFF_MS。
+ *     引脚：PA8(指南者) + PC0(霸道) 同时驱动。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_BEEP_TIM)
+int main(void)
+{
+    BEEP_GPIO_Config();          /* PA8 / PC0 推挽输出，默认静音 */
+
+    BEEP_TIM_Interrupt_Config(); /* TIM2 1ms 中断，启动间断发声 */
+
+    /* 发声节奏完全由 TIM2 中断控制，主循环无需做任何事 */
+    while (1)
+    {
+    }
+}
+#endif /* DEMO_BEEP_TIM */
+
+
+/*======================================================================*
+ * 示例 5（本次新增）：复位常响常亮 + K1 灭 LED + K2 定时器间断响
+ *
+ *   野火「指南者」STM32F103 —— 使用定时器（TIM2）
+ *
+ *   1. 按下 RESET（NRST）复位后：
+ *        - RGB 三个 LED 常亮；
+ *        - 蜂鸣器【常响】（PA8 常开，不启动间断节拍）。
+ *   2. 按下 K1（KEY1，PA0）：LED 全部熄灭（蜂鸣器不受影响，仍常响）。
+ *   3. 按下 K2（KEY2，PC13）：启动 TIM2 1ms 更新中断，
+ *        蜂鸣器改为【间断响】（响 BEEP_ON_MS / 停 BEEP_OFF_MS 循环，
+ *        节奏在 bsp_tim.h 中修改，当前为 500ms/500ms）。
+ *
+ *   定时器说明：
+ *       - 复位后常响阶段 TIM2 不参与，蜂鸣器由 GPIO 持续打开；
+ *       - K2 按下后调用 BEEP_TIM_Interrupt_Config() 启动 TIM2，
+ *         由 TIM2 中断服务程序（在 bsp_tim.c 中）产生间断节拍。
+ *
+ *   仅复用工程已有的 bsp_led / bsp_beep / bsp_key / bsp_tim 接口，
+ *   未改动本文件夹中的任何其他文件。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_KB_BEEP_TIM)
+int main(void)
+{
+    uint8_t tim_started = 0u;   /* TIM2 是否已启动，避免 K2 连按时重复初始化 */
+
+    /* 各模块自初始化 */
+    LED_GPIO_Config();
+    BEEP_GPIO_Config();
+    KEY_GPIO_Config();
+
+    /* 复位后初始状态：RGB 全亮 + 蜂鸣器常响 */
+    LED_RGB(1, 1, 1);
+    BEEP_ALL_ON();              /* 常响：PA8(指南者)/PC0(霸道) 持续输出 */
+
+    while (1)
+    {
+        if (KEY1_PressEvent())       /* K1：只灭 LED */
+        {
+            LED_RGB(0, 0, 0);
+        }
+
+        if (KEY2_PressEvent())       /* K2：启动 TIM2，蜂鸣器改为间断响 */
+        {
+            if (tim_started == 0u)
+            {
+                BEEP_TIM_Interrupt_Config();  /* TIM2 1ms 中断 + 启动间断发声 */
+                tim_started = 1u;
+            }
+            else
+            {
+                BEEP_TIM_BeepStart();         /* 已启动则恢复间断发声 */
+            }
+        }
+    }
+}
+#endif /* DEMO_KB_BEEP_TIM */
