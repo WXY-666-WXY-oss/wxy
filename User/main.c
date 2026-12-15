@@ -29,16 +29,18 @@
 #define DEMO_BEEP_TIM     4
 #define DEMO_KB_BEEP_TIM  5   /* 本次新增：复位常响常亮 / K1灭LED / K2间断响 */
 #define DEMO_USART_ECHO   6   /* 追加示例6：USART1 115200 中断回显（task06 实验） */
+#define DEMO_RGB_SYSTICK  7   /* 新增示例7：SysTick 精准延时的 RGB 七色流水灯 */
 
 #ifndef DEMO_SELECT
-#define DEMO_SELECT     DEMO_USART_ECHO   /* <== 在这里选择要运行的示例 */
+#define DEMO_SELECT     DEMO_USART_ECHO    /* <== 在这里选择要运行的示例（串口命令控制） */
 #endif
 /*----------------------------------------------------------------------*/
 
 #if (DEMO_SELECT != DEMO_KEY) && (DEMO_SELECT != DEMO_RGB) && \
     (DEMO_SELECT != DEMO_SOS) && (DEMO_SELECT != DEMO_BEEP_TIM) && \
-    (DEMO_SELECT != DEMO_KB_BEEP_TIM) && (DEMO_SELECT != DEMO_USART_ECHO)
-#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO 之一"
+    (DEMO_SELECT != DEMO_KB_BEEP_TIM) && (DEMO_SELECT != DEMO_USART_ECHO) && \
+    (DEMO_SELECT != DEMO_RGB_SYSTICK)
+#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO / DEMO_RGB_SYSTICK 之一"
 #endif
 
 
@@ -297,15 +299,17 @@ int main(void)
 
 
 /*======================================================================*
- * 示例 6（追加）：USART1 RXNE 中断回显  —— task06-usart-echo
+ * 示例 6（修改）：USART1 RXNE 中断 —— 串口命令控制红灯和蜂鸣器
  *
  *   硬件：野火指南者 STM32F103ZE，USART1 = PA9(TX) / PA10(RX)
  *   参数：115200 - 8 - N - 1，APB2=72MHz，BRR=0x0271
- *   功能：
- *     1. 上电复位后通过串口发送一次三行 banner（只发一次，不循环）；
- *     2. PC 发任意字符，MCU 在 RXNE 中断中原样回显；
- *     3. KEY1(PA0) 翻转 RGB LED 亮/灭；
- *     4. KEY2(PC13) 翻转蜂鸣器响/停（保留 task05 功能）。
+ *
+ *   在野火多功能调试助手中发送单个字符（也兼容十六进制发送 01/02/03/04）：
+ *     发 '1' -> 红灯亮（RGB 中只有 R=PB5 点亮，G/B 熄灭）
+ *     发 '2' -> 红灯灭（RGB 全灭）
+ *     发 '3' -> 蜂鸣器响（PA8 / PC0 置高）
+ *     发 '4' -> 蜂鸣器不响（PA8 / PC0 置低）
+ *   每次执行后串口回显一条确认信息；其他字符仍原样回显。
  *
  *   注意：PA9/PA10 在 GPIOA->CRH 中的配置位 ——
  *         PA9 对应 bits[7:4]，PA10 对应 bits[8:11]。
@@ -355,48 +359,113 @@ static void USART1_Init_115200(void)
 
 int main(void)
 {
-    uint8_t led_on = 0u;
-    uint8_t beep_on = 0u;
-
     LED_GPIO_Config();
     BEEP_GPIO_Config();
-    KEY_GPIO_Config();
 
-    LED_RGB(1, 1, 1);       /* RGB 全亮 */
-    BEEP_ALL_OFF();         /* 蜂鸣器关 */
+    LED_RGB(0, 0, 0);       /* 初始状态：红灯灭（RGB 全灭） */
+    BEEP_ALL_OFF();         /* 初始状态：蜂鸣器不响 */
 
     /* 串口初始化 + 上电只发一次的 banner */
     USART1_Init_115200();
-    USART1_SendString("\r\n=== Task06 USART1 RXNE interrupt echo ===\r\n");
-    USART1_SendString("Baud 115200 8-N-1. Type a char, MCU echoes it back.\r\n");
-    USART1_SendString("KEY1 toggles LED, KEY2 toggles BEEP (task05 kept).\r\n");
+    USART1_SendString("\r\n=== Task06 USART1 command control ===\r\n");
+    USART1_SendString("Baud 115200 8-N-1. Commands:\r\n");
+    USART1_SendString("  1 -> RED ON    2 -> RED OFF\r\n");
+    USART1_SendString("  3 -> BEEP ON   4 -> BEEP OFF\r\n");
 
+    /* 所有控制都在 USART1 接收中断中完成，主循环空闲 */
     while (1)
     {
-        if (KEY1_PressEvent())          /* KEY1：翻转 LED 亮/灭 */
-        {
-            led_on = (uint8_t)!led_on;
-            LED_RGB(led_on, led_on, led_on);
-        }
-
-        if (KEY2_PressEvent())          /* KEY2：翻转蜂鸣器响/停 */
-        {
-            beep_on = (uint8_t)!beep_on;
-            if (beep_on) { BEEP_ALL_ON(); }
-            else         { BEEP_ALL_OFF(); }
-        }
     }
 }
 
-/* USART1 接收中断：读 DR 清 RXNE，原样写回 DR 完成回显 */
+/* USART1 接收中断：'1'/'2' 控制红灯，'3'/'4' 控制蜂鸣器 */
 void USART1_IRQHandler(void)
 {
     uint16_t ch;
+
     if (USART1->SR & USART_SR_RXNE)
     {
         ch = (uint16_t)(USART1->DR & (uint16_t)0x00FF);  /* 读 DR 自动清 RXNE */
-        USART1->DR = ch;                                  /* 回显收到的字符 */
+
+        switch (ch)
+        {
+            case '1':                          /* 字符 '1' 或十六进制 01：红灯亮 */
+            case 0x01:
+                LED_RGB(1, 0, 0);
+                USART1_SendString("\r\n[1] RED ON\r\n");
+                break;
+
+            case '2':                          /* 字符 '2' 或十六进制 02：红灯灭 */
+            case 0x02:
+                LED_RGB(0, 0, 0);
+                USART1_SendString("\r\n[2] RED OFF\r\n");
+                break;
+
+            case '3':                          /* 字符 '3' 或十六进制 03：蜂鸣器响 */
+            case 0x03:
+                BEEP_ALL_ON();
+                USART1_SendString("\r\n[3] BEEP ON\r\n");
+                break;
+
+            case '4':                          /* 字符 '4' 或十六进制 04：蜂鸣器不响 */
+            case 0x04:
+                BEEP_ALL_OFF();
+                USART1_SendString("\r\n[4] BEEP OFF\r\n");
+                break;
+
+            default:                           /* 其他字符原样回显 */
+                USART1->DR = ch;
+                break;
+        }
     }
 }
 
 #endif /* DEMO_USART_ECHO */
+
+
+/*======================================================================*
+ * 示例 7（本次新增）：SysTick 精准延时的 RGB 七色流水灯
+ *
+ *   在示例 2（原 rgb.c）的基础上改造：LED 流水顺序与节奏完全不变
+ *       红 -> 绿 -> 蓝 -> 黄 -> 品红 -> 青 -> 白，每色停留 1000 ms，
+ *   仅把原先靠空循环粗略计时的 RGB_Delay_ms() 换成 SysTick 精准延时。
+ *
+ *   SysTick 说明：
+ *       - 复用 bsp_delay.c 中的 Delay_ms()，其内部由 SysTick 实现：
+ *         重装值 = SystemCoreClock/1000 - 1，随系统主频自动计算；
+ *       - 采用查询 COUNTFLAG 的轮询方式，不开启 SysTick 中断，
+ *         因此无需编写 SysTick_Handler()，也不占用中断资源；
+ *       - bsp_delay.c 已在工程中参与编译，这里只需包含 bsp_delay.h。
+ *
+ *   示例 1~6 的代码保持原样，本示例通过 DEMO_SELECT 切换运行。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_RGB_SYSTICK)
+int main(void)
+{
+    LED_GPIO_Config();
+
+    while (1)
+    {
+        LED_RGB(1, 0, 0);   /* 红 */
+        Delay_ms(1000);
+
+        LED_RGB(0, 1, 0);   /* 绿 */
+        Delay_ms(1000);
+
+        LED_RGB(0, 0, 1);   /* 蓝 */
+        Delay_ms(1000);
+
+        LED_RGB(1, 1, 0);   /* 红 + 绿 -> 黄色 */
+        Delay_ms(1000);
+
+        LED_RGB(1, 0, 1);   /* 红 + 蓝 -> 品红 */
+        Delay_ms(1000);
+
+        LED_RGB(0, 1, 1);   /* 绿 + 蓝 -> 青色 */
+        Delay_ms(1000);
+
+        LED_RGB(1, 1, 1);   /* 红 + 绿 + 蓝 -> 白色 */
+        Delay_ms(1000);
+    }
+}
+#endif /* DEMO_RGB_SYSTICK */
