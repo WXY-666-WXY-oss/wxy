@@ -1,0 +1,51 @@
+FreeRTOS 主程序 —— 编译 + 烧录说明
+============================================================
+野火指南者 STM32F103ZET6 | FreeRTOS v10.5.1 | 主任务管理 5 子任务
+固件：Output\Task09_FreeRTOS.hex（已含 0x08000000 Flash 基址）
+
+【最简单：一键脚本】
+  右键 "一键烧录_FreeRTOS.ps1" -> 使用 PowerShell 运行
+  （若提示脚本被禁止，先在 PowerShell 执行：
+    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass）
+  脚本会自动：编译工程 -> 复制 hex 到桌面 -> 配好 mcuisp -> 打开 mcuisp。
+  然后按下面【烧录步骤】在 mcuisp 里点开始编程。
+
+【或：手动 Keil 编译】
+  1. 打开 Project\RVMDK（uv4）\iSO-STM32.uvprojx
+  2. 确认 User\main.c 顶部：#define DEMO_SELECT  DEMO_FREERTOS
+  3. 点 Build/Rebuild（F7），输出 Output\Task09_FreeRTOS.hex
+  注意：若你的 Windows 用户名含中文，Keil 里直接编译可能出现
+        "L6002U: could not open port.o"。解决办法二选一：
+        a) 用上面的一键脚本（已自动把 TEMP 指向英文目录）；
+        b) 手动把系统 TEMP/TMP 改到纯英文路径如 C:\wxy_tmp 后重编译。
+
+【烧录步骤（mcuisp 串口 ISP）】
+  1. 开发板进 ISP 模式：BOOT0 接 3.3V、BOOT1 接 GND，按一次复位
+     （支持 DTR/RTS 一键下载的板子可跳过手动拨码）
+  2. 打开桌面 mcuisp.exe：
+     - 端口选 USB 转串口（当前 COM3 / CH340）
+     - 点【读器件信息】确认连上芯片
+  3. 点【装载】，选桌面 FreeRTOS_Task09.hex（或 Output\Task09_FreeRTOS.hex）
+  4. 保持【校验】勾选；不要勾【写选项字节】(Option Bytes 首字节 A5 是读保护，会锁片)
+  5. 点【开始编程】，等待烧录+校验完成
+  6. 烧完把 BOOT0 接回 GND，复位，程序开始运行
+
+【也可用 ST-Link / STM32CubeProgrammer】
+  加载 Output\Task09_FreeRTOS.hex 烧录并复位即可（SWD）。
+
+【运行验证】
+  串口助手：115200-8-N-1，接 PA9(TX)/PA10(RX) 的 USB 转串口。
+  上电应看到：
+    ========================================
+     FreeRTOS MAIN TASK  (5 sub-tasks)
+     K1->LED   K2->BEEP
+     serial: help status led beep dht
+    ========================================
+    [MAIN] create LED OK / BEEP OK / KEY OK / UART OK / DHT11 OK
+  操作：
+    - RGB 灯七色循环（LED 任务）
+    - 蜂鸣器周期性短鸣（BEEP 任务）
+    - 按 K1 挂起/恢复 LED 任务，按 K2 挂起/恢复 BEEP 任务（KEY + 主任务）
+    - 串口发 help 查看命令；发 status 打印各任务状态与温湿度；
+      led/beep/dht 分别切换对应子任务
+  若串口无输出：检查 BOOT0 是否接回 GND、串口端口/波特率、TX/RX 接线。

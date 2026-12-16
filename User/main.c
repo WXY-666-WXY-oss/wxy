@@ -31,17 +31,19 @@
 #define DEMO_USART_ECHO   6   /* 追加示例6：USART1 115200 中断回显（task06 实验） */
 #define DEMO_RGB_SYSTICK  7   /* 新增示例7：SysTick 精准延时的 RGB 七色流水灯 */
 #define DEMO_DHT11        8   /* 新增示例8：DHT11 温湿度采集 -> USART1 串口输出 */
+#define DEMO_FREERTOS     9   /* 新增示例9：FreeRTOS 主任务管理 5 个子任务 */
 
 #ifndef DEMO_SELECT
-#define DEMO_SELECT     DEMO_DHT11         /* <== 在这里选择要运行的示例（示例8 DHT11） */
+#define DEMO_SELECT     DEMO_FREERTOS      /* <== 在这里选择要运行的示例（示例9 FreeRTOS） */
 #endif
 /*----------------------------------------------------------------------*/
 
 #if (DEMO_SELECT != DEMO_KEY) && (DEMO_SELECT != DEMO_RGB) && \
     (DEMO_SELECT != DEMO_SOS) && (DEMO_SELECT != DEMO_BEEP_TIM) && \
     (DEMO_SELECT != DEMO_KB_BEEP_TIM) && (DEMO_SELECT != DEMO_USART_ECHO) && \
-    (DEMO_SELECT != DEMO_RGB_SYSTICK) && (DEMO_SELECT != DEMO_DHT11)
-#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO / DEMO_RGB_SYSTICK / DEMO_DHT11 之一"
+    (DEMO_SELECT != DEMO_RGB_SYSTICK) && (DEMO_SELECT != DEMO_DHT11) && \
+    (DEMO_SELECT != DEMO_FREERTOS)
+#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO / DEMO_RGB_SYSTICK / DEMO_DHT11 / DEMO_FREERTOS 之一"
 #endif
 
 
@@ -493,8 +495,10 @@ int main(void)
  *======================================================================*/
 #if (DEMO_SELECT == DEMO_DHT11)
 
-#include "systick.c"   /* 提供 delay_us / delay_ms（DHT11 时序所需） */
-#include "dht11.c"     /* 提供 DHT11_Init / DHT11_Read */
+/* 【FreeRTOS 合并改造】原为 #include "systick.c"/"dht11.c"，
+   现两文件已正式加入 Keil 工程的 USER 组统一编译，这里改为包含头文件。 */
+#include "systick.h"   /* 提供 delay_us / delay_ms（DHT11 时序所需） */
+#include "dht11.h"     /* 提供 DHT11_Init / DHT11_Read */
 
 /* 寄存器直驱 USART1 发送一个字符串（阻塞等待 TXE 置位） */
 static void DHT11_USART1_SendString(const char *str)
@@ -564,3 +568,60 @@ int main(void)
 }
 
 #endif /* DEMO_DHT11 */
+
+
+/*======================================================================*
+ * 示例 9（本次新增）：FreeRTOS 主任务管理 5 个子任务
+ *
+ *   野火「指南者」STM32F103ZE —— 引入 FreeRTOS v10.5.1
+ *       main task（优先级4）创建并管理 5 个子任务：
+ *         LED(1) / BEEP(1) / KEY(3) / UART(2) / DHT11(2)
+ *
+ *   硬件驱动全部复用工程已有文件，未另起一套：
+ *       bsp_led.c  -> LED_RGB()
+ *       bsp_beep.c -> BEEP_ALL_ON/OFF()
+ *       bsp_key.c  -> KEY1_PressEvent()/KEY2_PressEvent()
+ *       dht11.c    -> DHT11_Init()/DHT11_Read()
+ *       usart1.c   -> USART1_Init() + printf 重定向
+ *
+ *   管理逻辑（见 Tasks 下的 ft_*.c）：
+ *       - 按键/串口命令统一进命令队列，由 main task 挂起/恢复子任务；
+ *       - 每个子任务周期性汇报心跳，3 秒无心跳由 main task 自动重建；
+ *       - main task 每秒打印一次系统状态（串口 115200）。
+ *
+ *   操作：K1 切 LED 任务，K2 切 BEEP 任务；
+ *         串口发 help 查看命令（help/status/led/beep/dht）。
+ *
+ *   注意：SysTick 已交给 FreeRTOS 作心跳；原 systick.c 的延时改为
+ *         DWT 周期计数器实现，接口不变，裸机示例仍可正常切换使用。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_FREERTOS)
+
+#include "app_tasks.h"
+#include "usart1.h"
+#include "dht11.h"
+
+int main(void)
+{
+    /* 1. 复用现有驱动初始化硬件（中断优先级分组须在启动调度器前设置） */
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
+
+    LED_GPIO_Config();
+    BEEP_GPIO_Config();
+    KEY_GPIO_Config();
+    DHT11_Init();                 /* PE6 数据脚 */
+    USART1_Init(115200);          /* PA9/PA10，printf 已重定向到此 */
+
+    /* 2. 创建通信对象与主任务，由主任务再创建 5 个子任务 */
+    MainTask_Create();
+
+    /* 3. 启动调度器（此后不再返回） */
+    vTaskStartScheduler();
+
+    /* 若返回说明堆内存不足，调度器启动失败 */
+    for (;;)
+    {
+    }
+}
+
+#endif /* DEMO_FREERTOS */

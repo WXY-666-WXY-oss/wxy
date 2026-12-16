@@ -1,29 +1,59 @@
 #include "systick.h"
 
+/* 本工程的精简版 core_cm3.h 未定义 DWT，这里按 Cortex-M3 手册直接映射寄存器 */
+typedef struct
+{
+    volatile uint32_t CTRL;      /* 0x00 */
+    volatile uint32_t CYCCNT;    /* 0x04 */
+} DWT_Regs_Type;
+#define DWT  ((DWT_Regs_Type *)0xE0001000UL)
+#define DWT_CTRL_CYCCNTENA_Msk  (1UL << 0)
+
 /*
- * 用 SysTick 实现精确延时（野火/正点原子经典写法）
- * 时钟源选 HCLK/8 = 9MHz（系统 72MHz 时），1 tick ≈ 0.111us
- * 每次调用自行设置 LOAD 并轮询 COUNTFLAG，不依赖 SysTick 中断。
+ * 【FreeRTOS 合并改造】
+ * 原实现用 SysTick 轮询做延时，会改写 SysTick->LOAD/VAL/CTRL。
+ * FreeRTOS 需要独占 SysTick 作为系统心跳，因此这里改用 Cortex-M3 的
+ * DWT->CYCCNT 周期计数器实现 delay_us / delay_ms：
+ *   - 接口函数不变，dht11.c 等原有代码无需修改；
+ *   - 不再触碰 SysTick，与 FreeRTOS 心跳完全互不干扰；
+ *   - 裸机示例（DEMO_DHT11 等）同样可正常使用。
  */
-static uint8_t  fac_us = 0;   // 1us 需要的 tick 数（72MHz -> 9）
+static uint8_t dwt_ready = 0;
 
-void SysTick_Init(void) {
-  SysTick_CLKSourceConfig(SysTick_CLKSource_HCLK_Div8);
-  fac_us = SystemCoreClock / 8000000;   // 72MHz -> 9
+static void DWT_Init(void)
+{
+    if (dwt_ready) return;
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   /* 使能跟踪部件（core_cm3.h 已定义）*/
+    DWT->CYCCNT = 0;
+    DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;             /* 使能周期计数器 */
+    dwt_ready = 1;
 }
 
-void delay_us(uint32_t us) {
-  uint32_t ticks = us * fac_us;
-  if (ticks == 0) return;
-
-  SysTick->LOAD = ticks - 1;            // 装载计数值
-  SysTick->VAL  = 0;                    // 清空当前值
-  SysTick->CTRL |= SysTick_CTRL_ENABLE_Msk;              // 使能
-  while ((SysTick->CTRL & (1 << 16)) == 0);              // 等 COUNTFLAG 置位
-  SysTick->CTRL &= ~SysTick_CTRL_ENABLE_Msk;             // 关闭
-  SysTick->VAL  = 0;
+void SysTick_Init(void)
+{
+    /* 保留原接口：现在只初始化 DWT 时基（SysTick 交给 FreeRTOS 管理） */
+    DWT_Init();
 }
 
-void delay_ms(uint32_t ms) {
-  while (ms--) delay_us(1000);
+void delay_us(uint32_t us)
+{
+    uint32_t start;
+    uint32_t ticks;
+
+    DWT_Init();
+    ticks = us * (SystemCoreClock / 1000000UL);
+    if (ticks == 0) return;
+
+    start = DWT->CYCCNT;
+    while ((DWT->CYCCNT - start) < ticks)
+    {
+    }
+}
+
+void delay_ms(uint32_t ms)
+{
+    while (ms--)
+    {
+        delay_us(1000);
+    }
 }
