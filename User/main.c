@@ -30,17 +30,18 @@
 #define DEMO_KB_BEEP_TIM  5   /* 本次新增：复位常响常亮 / K1灭LED / K2间断响 */
 #define DEMO_USART_ECHO   6   /* 追加示例6：USART1 115200 中断回显（task06 实验） */
 #define DEMO_RGB_SYSTICK  7   /* 新增示例7：SysTick 精准延时的 RGB 七色流水灯 */
+#define DEMO_DHT11        8   /* 新增示例8：DHT11 温湿度采集 -> USART1 串口输出 */
 
 #ifndef DEMO_SELECT
-#define DEMO_SELECT     DEMO_USART_ECHO    /* <== 在这里选择要运行的示例（串口命令控制） */
+#define DEMO_SELECT     DEMO_DHT11         /* <== 在这里选择要运行的示例（示例8 DHT11） */
 #endif
 /*----------------------------------------------------------------------*/
 
 #if (DEMO_SELECT != DEMO_KEY) && (DEMO_SELECT != DEMO_RGB) && \
     (DEMO_SELECT != DEMO_SOS) && (DEMO_SELECT != DEMO_BEEP_TIM) && \
     (DEMO_SELECT != DEMO_KB_BEEP_TIM) && (DEMO_SELECT != DEMO_USART_ECHO) && \
-    (DEMO_SELECT != DEMO_RGB_SYSTICK)
-#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO / DEMO_RGB_SYSTICK 之一"
+    (DEMO_SELECT != DEMO_RGB_SYSTICK) && (DEMO_SELECT != DEMO_DHT11)
+#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO / DEMO_RGB_SYSTICK / DEMO_DHT11 之一"
 #endif
 
 
@@ -469,3 +470,97 @@ int main(void)
     }
 }
 #endif /* DEMO_RGB_SYSTICK */
+
+
+/*======================================================================*
+ * 示例 8（本次新增）：DHT11 温湿度采集 -> USART1 串口输出
+ *
+ *   野火「指南者」STM32F103ZE：DHT11 DATA -> PE6（见 dht11.h 的宏配置）
+ *   USART1 = PA9(TX)/PA10(RX)，115200-8N-1，输出格式 Temp:29C Humi:16%
+ *
+ *   实现要点（不改动示例1~7，也不改动工程已有文件）：
+ *     1) DHT11 驱动与 us 级延时通过 #include 在本编译单元内引入：
+ *          #include "systick.c"   -> delay_us / delay_ms（HCLK/8 时基）
+ *          #include "dht11.c"     -> DHT11_Init / DHT11_Read
+ *        这两个 .c 已随本次放到 User/ 目录，但未登记进 Keil 工程分组，
+ *        故用 #include 引入以避免改动 .uvprojx；相应地【不要把这两个 .c
+ *        再加进 Keil 的 USER 组】，否则会重复定义。
+ *     2) 串口采用寄存器直驱（与示例6相同），不依赖 stm32f10x_usart.c，
+ *        因为工程 FWLB 组并未添加该库文件。BRR=0x0271 对应 115200。
+ *     3) 只包含一个 main()，与其他示例互斥，不会产生多重定义。
+ *
+ *   接线：VCC->3.3V，GND->GND，DATA->PE6，DATA与VCC之间加4.7kΩ上拉。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_DHT11)
+
+#include "systick.c"   /* 提供 delay_us / delay_ms（DHT11 时序所需） */
+#include "dht11.c"     /* 提供 DHT11_Init / DHT11_Read */
+
+/* 寄存器直驱 USART1 发送一个字符串（阻塞等待 TXE 置位） */
+static void DHT11_USART1_SendString(const char *str)
+{
+    while (*str)
+    {
+        while (!(USART1->SR & USART_SR_TXE)) { }
+        USART1->DR = (uint16_t)(*str++);
+    }
+}
+
+/* 发送一个无符号整数（十进制） */
+static void DHT11_USART1_SendUint(uint32_t v)
+{
+    char buf[12];
+    uint8_t i = 0;
+    char c;
+
+    if (v == 0) { DHT11_USART1_SendString("0"); return; }
+    while (v > 0) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
+    while (i > 0)
+    {
+        c = buf[--i];
+        while (!(USART1->SR & USART_SR_TXE)) { }
+        USART1->DR = (uint16_t)c;
+    }
+}
+
+/* USART1 初始化：PA9=TX / PA10=RX, 115200-8N1（寄存器方式） */
+static void DHT11_USART1_Init(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_USART1EN;
+    GPIOA->CRH &= ~((uint32_t)0xFF << 4);
+    GPIOA->CRH |=  ((uint32_t)0x4B << 4);   /* PA9=0xB(TX), PA10=0x4(RX) */
+    USART1->BRR = (uint16_t)0x0271;         /* 72MHz / 115200 */
+    USART1->CR1 = (uint16_t)(USART_CR1_UE | USART_CR1_TE | USART_CR1_RE);
+}
+
+int main(void)
+{
+    DHT11_Data dht;
+
+    SysTick_Init();             /* 初始化 us 延时时基（HCLK/8，SystemCoreClock/8） */
+    DHT11_Init();               /* PE6 数据脚初始化，空闲高电平 */
+    DHT11_USART1_Init();        /* USART1 115200-8N1 */
+
+    DHT11_USART1_SendString("\r\n=== DHT11 -> USART1 115200 8-N-1 ===\r\n");
+
+    delay_ms(2000);             /* 上电后等待传感器稳定（说明书要求 >1s，取 2s） */
+
+    while (1)
+    {
+        if (DHT11_Read(&dht) == 0)   /* 0 = 校验通过 */
+        {
+            DHT11_USART1_SendString("Temp:");
+            DHT11_USART1_SendUint(dht.temp_int);
+            DHT11_USART1_SendString("C Humi:");
+            DHT11_USART1_SendUint(dht.hum_int);
+            DHT11_USART1_SendString("%\r\n");
+        }
+        else
+        {
+            DHT11_USART1_SendString("DHT11 read error!\r\n");
+        }
+        delay_ms(2000);         /* 两次读取间隔 >= 2s（说明书要求） */
+    }
+}
+
+#endif /* DEMO_DHT11 */
