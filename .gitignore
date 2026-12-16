@@ -65,3 +65,7 @@ ehthumbs.db
 
 # Other
 *.dep
+
+# Local flashing helpers (kept locally only)
+/一键烧录_FreeRTOS.ps1
+/烧录_FreeRTOS_说明.txt
