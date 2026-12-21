@@ -7,6 +7,7 @@
   *   DEMO_SOS          原 sos.c   —— 摩尔斯 SOS 求救蜂鸣
   *   DEMO_BEEP_TIM     原 main.c  —— TIM2 1ms 中断驱动的间断蜂鸣
   *   DEMO_KB_BEEP_TIM  【新增示例5】复位常响常亮 / K1灭LED / K2间断响(定时器)
+  *   DEMO_LCD          【新增示例10】点亮 3.2 寸 LCD，纯英文界面显示温湿度/运行时间
   *
   * 用法：修改下面的 DEMO_SELECT 宏，只重新编译 main.c 即可切换示例。
   *      本文件同一时刻只编译一个 main()，不会产生多重定义。
@@ -21,6 +22,7 @@
 #include "bsp_key.h"
 #include "bsp_tim.h"
 #include "bsp_delay.h"
+#include "bsp_lcd.h"
 
 /*---------------------- 示例选择：改这一行即可切换 ----------------------*/
 #define DEMO_KEY          1
@@ -32,9 +34,10 @@
 #define DEMO_RGB_SYSTICK  7   /* 新增示例7：SysTick 精准延时的 RGB 七色流水灯 */
 #define DEMO_DHT11        8   /* 新增示例8：DHT11 温湿度采集 -> USART1 串口输出 */
 #define DEMO_FREERTOS     9   /* 新增示例9：FreeRTOS 主任务管理 5 个子任务 */
+#define DEMO_LCD          10  /* 新增示例10：LCD 纯英文界面（第一步：点亮屏幕） */
 
 #ifndef DEMO_SELECT
-#define DEMO_SELECT     DEMO_FREERTOS      /* <== 在这里选择要运行的示例（示例9 FreeRTOS） */
+#define DEMO_SELECT     DEMO_LCD           /* <== 在这里选择要运行的示例（示例10 LCD 纯英文界面） */
 #endif
 /*----------------------------------------------------------------------*/
 
@@ -42,8 +45,8 @@
     (DEMO_SELECT != DEMO_SOS) && (DEMO_SELECT != DEMO_BEEP_TIM) && \
     (DEMO_SELECT != DEMO_KB_BEEP_TIM) && (DEMO_SELECT != DEMO_USART_ECHO) && \
     (DEMO_SELECT != DEMO_RGB_SYSTICK) && (DEMO_SELECT != DEMO_DHT11) && \
-    (DEMO_SELECT != DEMO_FREERTOS)
-#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO / DEMO_RGB_SYSTICK / DEMO_DHT11 / DEMO_FREERTOS 之一"
+    (DEMO_SELECT != DEMO_FREERTOS) && (DEMO_SELECT != DEMO_LCD)
+#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO / DEMO_RGB_SYSTICK / DEMO_DHT11 / DEMO_FREERTOS / DEMO_LCD 之一"
 #endif
 
 
@@ -625,3 +628,370 @@ int main(void)
 }
 
 #endif /* DEMO_FREERTOS */
+
+/*======================================================================*
+ * 示例 10（本次新增）：第一步 —— 点亮野火指南者 3.2 寸 LCD，纯英文界面
+ *
+ *   硬件：野火「指南者」STM32F103VET6 + 3.2 寸 TFT LCD（FSMC 8080 并口）
+ *         CS=PD7(NE1) RS=PD11(A16) RD=PD4(NOE) WR=PD5(NWE)
+ *         RST=PE1 BL=PD12(低电平点亮) 数据线 FSMC_D0~D15
+ *         屏幕控制器自动识别：ILI9341 / ST7789V
+ *
+ *   显示：竖屏 240x320（扫描模式 6，文字正向），全部使用 ASCII 字符，
+ *         不依赖任何中文字库。界面内容：
+ *             SMART BAND              标题栏（青色）
+ *             STEP 1  LCD READY       本步完成标志
+ *             TEMPERATURE  28 C       来自 DHT11（PE6），每 2 秒刷新
+ *             HUMIDITY     16 %       来自 DHT11（PE6），每 2 秒刷新
+ *             RUN TIME     000123 s   上电运行秒数，每 1 秒刷新
+ *             DHT11 : OK / NO SIGNAL  传感器状态
+ *             LCD   : ILI9341 240x320 控制器型号与分辨率
+ *
+ *   调试：USART1（PA9/PA10，板载 USB 转串口）115200-8-N-1，
+ *         上电打印 LCD ID 以及每次 DHT11 读数。
+ *
+ *   说明：本示例为裸机运行（不启动 FreeRTOS 调度器），
+ *         延时/计时用 systick.c 的 DWT 时基，不占用 SysTick 中断。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_LCD)
+
+#include "usart1.h"
+#include "systick.h"
+#include "dht11.h"
+#include "bsp_touch.h"
+#include <stdio.h>
+#include <string.h>
+
+/*------------------------- 界面配色（RGB565）— 龙凤呈祥·红金主题 -------------------------*/
+#define UI_BG        LCD_RGB565(16, 6, 6)        /* 深红黑背景（庄重） */
+#define UI_HEADER    LCD_RGB565(146, 20, 12)     /* 标题栏：中国红 */
+#define UI_TEXT      LCD_RGB565(250, 235, 180)   /* 主文字：金色偏白 */
+#define UI_MUTED     LCD_RGB565(190, 150, 90)    /* 标签：暗金 */
+#define UI_GREEN     LCD_RGB565(74, 222, 128)    /* 正常状态：绿 */
+#define UI_YELLOW    LCD_RGB565(255, 205, 60)    /* 数值/单位：亮金 */
+#define UI_LABEL     LCD_RGB565(255, 180, 80)    /* 标签：金橙 */
+#define UI_LINE      LCD_RGB565(120, 70, 20)     /* 分隔线：暗金 */
+#define UI_BTN_BG    LCD_RGB565(146, 20, 12)     /* 按钮：中国红 */
+#define UI_BTN_BG2   LCD_RGB565(146, 20, 12)     /* 按钮：中国红（Back） */
+#define UI_MAGENTA   LCD_RGB565(236, 72, 153)    /* 保留 */
+#define UI_TOTEM     LCD_RGB565(200, 130, 40)    /* 龙/凤图腾：古铜金 */
+
+/* 界面状态机 */
+#define UI_STATE_MAIN   0
+#define UI_STATE_ABOUT  1
+
+/* 按钮区域 */
+#define BTN_ABOUT_X   176
+#define BTN_ABOUT_Y   272
+#define BTN_ABOUT_W   52
+#define BTN_ABOUT_H   30
+/* Back 按钮：底部居中偏右、加大，便于点按（避开与 About 同位置） */
+#define BTN_BACK_X    140
+#define BTN_BACK_Y    270
+#define BTN_BACK_W    84
+#define BTN_BACK_H    30
+
+/* 判断坐标是否落在按钮内 */
+static uint8_t UI_InButton(uint16_t x, uint16_t y, uint16_t bx, uint16_t by,
+                           uint16_t bw, uint16_t bh)
+{
+    return (x >= bx && x < bx + bw && y >= by && y < by + bh) ? 1 : 0;
+}
+
+/* 画一个按钮（白色边框），文字在按钮区域内水平居中 */
+static void UI_DrawButton(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                          uint16_t bg, const char *label)
+{
+    uint16_t tw, tx;
+
+    LCD_Fill(x, y, w, h, bg);
+    LCD_Fill(x, y, w, 1, LCD_COLOR_WHITE);
+    LCD_Fill(x, y + h - 1, w, 1, LCD_COLOR_WHITE);
+    LCD_Fill(x, y, 1, h, LCD_COLOR_WHITE);
+    LCD_Fill(x + w - 1, y, 1, h, LCD_COLOR_WHITE);
+
+    LCD_SetFont(&LCD_Font8x16);
+    LCD_SetColors(LCD_COLOR_WHITE, bg);
+    tw = LCD_GetStringWidth(label);
+    tx = x + (tw < w ? (w - tw) / 2 : 0);   /* 按钮内居中 */
+    LCD_DrawString(tx, y + (h - 16) / 2, label);
+}
+
+/*====================== 主界面：龙凤呈祥 + 温湿度 + About 按钮 ======================*/
+/* 画龙（左）和凤（右）图腾，64x64 金色剪影，位于标题下方 */
+static void LCD_UI_DrawTotem(void)
+{
+    /* 左龙 x=8~72，右凤 x=168~232，均 y=52~116 */
+    LCD_SetColors(UI_TOTEM, UI_BG);
+    LCD_DrawBitmap(8, 52, 64, 64, LCD_GetTotemBitmap(0));    /* 龙 */
+    LCD_DrawBitmap(168, 52, 64, 64, LCD_GetTotemBitmap(1));  /* 凤 */
+}
+
+static void LCD_UI_DrawStatic(void)
+{
+    LCD_SetColors(UI_TEXT, UI_BG);
+    LCD_Clear(UI_BG);
+
+    /* 标题栏：中国红底 + 金字「龙凤呈祥」居中 */
+    LCD_Fill(0, 0, 240, 40, UI_HEADER);
+    LCD_Fill(0, 0, 240, 2, UI_YELLOW);    /* 顶部金线 */
+    LCD_Fill(0, 38, 240, 2, UI_YELLOW);   /* 底部金线 */
+
+    LCD_SetColors(UI_YELLOW, UI_HEADER);
+    LCD_DrawChinese(72, 12, 0x9F99);   /* 龙 */
+    LCD_DrawChinese(88, 12, 0x51E4);   /* 凤 */
+    LCD_DrawChinese(104, 12, 0x5448);  /* 呈 */
+    LCD_DrawChinese(120, 12, 0x7965);  /* 祥 */
+
+    /* 左龙右凤图腾 */
+    LCD_UI_DrawTotem();
+
+    /* 图腾下方金色分隔线 */
+    LCD_Fill(12, 124, 216, 2, UI_LINE);
+
+    /* 三个数据项的标签（8x16，金橙色） */
+    LCD_SetFont(&LCD_Font8x16);
+    LCD_SetColors(UI_LABEL, UI_BG);
+    LCD_DrawString(16, 142, "Temp :");
+    LCD_DrawString(16, 178, "Humi :");
+    LCD_DrawString(16, 214, "Run  :");
+
+    /* About 按钮（右下角） */
+    UI_DrawButton(BTN_ABOUT_X, BTN_ABOUT_Y, BTN_ABOUT_W, BTN_ABOUT_H,
+                  UI_BTN_BG, "About");
+}
+
+/* 刷新会变化的部分：温湿度、运行时间、底部状态行 */
+static void LCD_UI_DrawValues(uint8_t dht_ok, const DHT11_Data *dht, uint32_t sec)
+{
+    char buf[32];
+
+    /* 每次先清掉数值区域，避免旧内容残留 */
+    LCD_Fill(72, 138, 156, 32, UI_BG);   /* 温度数值 */
+    LCD_Fill(72, 174, 156, 32, UI_BG);   /* 湿度数值 */
+    LCD_Fill(72, 210, 156, 32, UI_BG);   /* 运行时间数值 */
+    LCD_Fill(16, 246, 200, 16, UI_BG);   /* 状态行（留出右下角按钮） */
+
+    /* 温度（16x32，三位补零，金色数值+单位） */
+    LCD_SetFont(&LCD_Font16x32);
+    LCD_SetColors(UI_YELLOW, UI_BG);
+    if (dht_ok)
+        snprintf(buf, sizeof(buf), "%03u C", (unsigned)dht->temp_int);
+    else
+        strcpy(buf, "--- C");
+    LCD_DrawString(72, 138, buf);
+
+    /* 湿度（16x32，三位补零，金色） */
+    LCD_SetColors(UI_YELLOW, UI_BG);
+    if (dht_ok)
+        snprintf(buf, sizeof(buf), "%03u %%", (unsigned)dht->hum_int);
+    else
+        strcpy(buf, "--- %");
+    LCD_DrawString(72, 174, buf);
+
+    /* 运行时间（16x32，六位补零，金色） */
+    LCD_SetColors(UI_YELLOW, UI_BG);
+    snprintf(buf, sizeof(buf), "%06lu s", (unsigned long)sec);
+    LCD_DrawString(72, 210, buf);
+
+    /* 底部状态行（8x16）：传感器状态 */
+    LCD_SetFont(&LCD_Font8x16);
+    LCD_SetColors(dht_ok ? UI_GREEN : UI_YELLOW, UI_BG);
+    LCD_DrawString(16, 246, dht_ok ? "Sensor Ok" : "Sensor No Signal");
+}
+
+/*====================== About 界面 ======================*/
+/* 姓名：武星宇 / 班级：24应用物理一班 / 学号：249051191017
+ * 中文用 LCD_DrawChinese（16x16 点阵，Unicode 码点），数字用 LCD_DrawString。 */
+static void LCD_UI_DrawAbout(void)
+{
+    LCD_SetColors(UI_TEXT, UI_BG);
+    LCD_Clear(UI_BG);
+
+    /* 标题栏：中国红底 + 金字 + 金线 */
+    LCD_Fill(0, 0, 240, 40, UI_HEADER);
+    LCD_Fill(0, 0, 240, 2, UI_YELLOW);
+    LCD_Fill(0, 38, 240, 2, UI_YELLOW);
+    LCD_SetFont(&LCD_Font8x16);
+    LCD_SetColors(UI_YELLOW, UI_HEADER);
+    LCD_DrawStringCenter(12, "About");
+
+    /* 标题下方金色分隔线 */
+    LCD_Fill(12, 48, 216, 2, UI_LINE);
+
+    /* ---- 信息行：中文标签(16x16) + 英文数字(8x16) ---- */
+    LCD_SetColors(UI_LABEL, UI_BG);
+
+    /* 姓名：武星宇 */
+    LCD_DrawChinese(16, 70, 0x59D3);  /* 姓 */
+    LCD_DrawChinese(32, 70, 0x540D);  /* 名 */
+    LCD_SetColors(UI_TEXT, UI_BG);
+    LCD_SetFont(&LCD_Font8x16);
+    LCD_DrawString(50, 74, ":");
+    LCD_SetColors(UI_YELLOW, UI_BG);
+    LCD_DrawChinese(70, 70, 0x6B66);  /* 武 */
+    LCD_DrawChinese(86, 70, 0x661F);  /* 星 */
+    LCD_DrawChinese(102, 70, 0x5B87); /* 宇 */
+
+    /* 班级：24应用物理一班 */
+    LCD_SetColors(UI_LABEL, UI_BG);
+    LCD_DrawChinese(16, 104, 0x73ED);  /* 班 */
+    LCD_DrawChinese(32, 104, 0x7EA7);  /* 级 */
+    LCD_SetColors(UI_TEXT, UI_BG);
+    LCD_SetFont(&LCD_Font8x16);
+    LCD_DrawString(50, 108, ":");
+    LCD_SetColors(UI_YELLOW, UI_BG);
+    LCD_DrawString(70, 108, "24");
+    LCD_DrawChinese(86, 104, 0x5E94);  /* 应 */
+    LCD_DrawChinese(102, 104, 0x7528); /* 用 */
+    LCD_DrawChinese(118, 104, 0x7269); /* 物 */
+    LCD_DrawChinese(134, 104, 0x7406); /* 理 */
+    LCD_DrawChinese(150, 104, 0x4E00); /* 一 */
+    LCD_DrawChinese(166, 104, 0x73ED); /* 班 */
+
+    /* 学号：249051191017 */
+    LCD_SetColors(UI_LABEL, UI_BG);
+    LCD_DrawChinese(16, 138, 0x5B66); /* 学 */
+    LCD_DrawChinese(32, 138, 0x53F7); /* 号 */
+    LCD_SetColors(UI_TEXT, UI_BG);
+    LCD_SetFont(&LCD_Font8x16);
+    LCD_DrawString(50, 142, ":");
+    LCD_SetColors(UI_YELLOW, UI_BG);
+    LCD_DrawString(70, 142, "249051191017");
+
+    /* 底部装饰：凤图腾小剪影居中 */
+    LCD_SetColors(UI_TOTEM, UI_BG);
+    LCD_DrawBitmap(88, 176, 64, 64, LCD_GetTotemBitmap(1));  /* 凤 */
+
+    /* Back 按钮（底部居中偏右，加大） */
+    UI_DrawButton(BTN_BACK_X, BTN_BACK_Y, BTN_BACK_W, BTN_BACK_H,
+                  UI_BTN_BG2, "Back");
+}
+
+int main(void)
+{
+    DHT11_Data dht = {0};
+    uint8_t  dht_ok = 0;
+    uint32_t t_ui = 0;
+    uint32_t t_dht = 0;
+    uint32_t now;
+
+    uint8_t        ui_state = UI_STATE_MAIN;
+    TouchPoint_t   touch;
+    TouchState_t   tstate;
+    uint32_t       t_dbg = 0;
+
+    SysTick_Init();
+    USART1_Init(115200);
+    printf("\r\n=== Smart Band Step1: LCD + Touch ===\r\n");
+
+    /* 1. 点亮屏幕 + 初始化触摸 */
+    LCD_Init();
+    Touch_Init();
+    printf("LCD ID = 0x%06lX, chip = %s, %ux%u, scan mode = %d\r\n",
+           (unsigned long)LCD_ReadID(), LCD_GetChipName(),
+           LCD_GetWidth(), LCD_GetHeight(), LCD_SCAN_MODE_DEFAULT);
+
+    /* 2. 进入主界面 */
+    DHT11_Init();
+    LCD_UI_DrawStatic();
+    LCD_UI_DrawValues(0, &dht, 0);
+    delay_ms(1500);
+
+    /* 3. 主循环 */
+    while (1)
+    {
+        now = millis();
+
+        /* 温湿度：每 2 秒读一次（主界面才需要刷新显示） */
+        if (t_dht == 0 || (uint32_t)(now - t_dht) >= 2000)
+        {
+            uint8_t rc;
+            t_dht = now;
+            rc = DHT11_Read(&dht);
+            dht_ok = (rc == 0) ? 1 : 0;
+            if (dht_ok)
+                printf("[%lus] Temp=%uC Humi=%u%%\r\n",
+                       (unsigned long)(now / 1000), dht.temp_int, dht.hum_int);
+            else
+                printf("[%lus] DHT11 err=%u (1=no ack 2=timeout 3=badsum 4=allzero)\r\n",
+                       (unsigned long)(now / 1000), (unsigned)rc);
+        }
+
+        /* 界面刷新：主界面每 1 秒，About 界面每 200ms 刷新触摸诊断 */
+        if (ui_state == UI_STATE_MAIN)
+        {
+            if (t_ui == 0 || (uint32_t)(now - t_ui) >= 1000)
+            {
+                t_ui = now;
+                LCD_UI_DrawValues(dht_ok, &dht, now / 1000);
+            }
+        }
+
+        /* 触摸扫描：边沿触发，处理按钮 */
+        tstate = Touch_Scan(&touch);
+        if (tstate == TOUCH_PRESSED)
+        {
+            /* 调试：打印触摸坐标（方便确认触摸是否读到、坐标是否偏移）
+             * raw = XPT2046 原始 12 位 ADC 值（0~4095）
+             * x/y = 换算到 240x320 屏幕坐标 */
+            printf("[TOUCH] rawX=%u rawY=%u  ->  x=%u y=%u\r\n",
+                   (unsigned)touch.raw_x, (unsigned)touch.raw_y,
+                   (unsigned)touch.x, (unsigned)touch.y);
+
+            if (ui_state == UI_STATE_MAIN)
+            {
+                if (UI_InButton(touch.x, touch.y, BTN_ABOUT_X, BTN_ABOUT_Y,
+                                BTN_ABOUT_W, BTN_ABOUT_H))
+                {
+                    ui_state = UI_STATE_ABOUT;
+                    Touch_ResetPressState();   /* 切界面复位触摸边沿状态 */
+                    LCD_UI_DrawAbout();
+                    printf("-> About\r\n");
+                }
+            }
+            else /* UI_STATE_ABOUT */
+            {
+                if (UI_InButton(touch.x, touch.y, BTN_BACK_X, BTN_BACK_Y,
+                                BTN_BACK_W, BTN_BACK_H))
+                {
+                    ui_state = UI_STATE_MAIN;
+                    Touch_ResetPressState();   /* 切回主界面同样复位 */
+                    LCD_UI_DrawStatic();
+                    LCD_UI_DrawValues(dht_ok, &dht, now / 1000);
+                    printf("<- Back to main\r\n");
+                }
+            }
+        }
+        else if (tstate == TOUCH_HELD)
+        {
+            /* 按住期间也检测按钮（About 界面的 Back 尤其重要）：
+             * 用坐标直接判定，不依赖边沿，避免抬指抖动吃掉边沿。 */
+            if (ui_state == UI_STATE_ABOUT)
+            {
+                if (UI_InButton(touch.x, touch.y, BTN_BACK_X, BTN_BACK_Y,
+                                BTN_BACK_W, BTN_BACK_H))
+                {
+                    ui_state = UI_STATE_MAIN;
+                    Touch_ResetPressState();
+                    LCD_UI_DrawStatic();
+                    LCD_UI_DrawValues(dht_ok, &dht, now / 1000);
+                    printf("<- Back to main (held)\r\n");
+                }
+            }
+        }
+
+        /* 调试：每 3 秒打印一次 ADC 读数（用 ADC 判定触摸，不再依赖 PENIRQ） */
+        if (t_dbg == 0 || (uint32_t)(now - t_dbg) >= 3000)
+        {
+            uint16_t drx, dry;
+            t_dbg = now;
+            Touch_ReadRaw(&drx, &dry);
+            printf("[ADC] rawX=%u rawY=%u (不触摸应接近 0/4095，触摸时在中间)\r\n",
+                   (unsigned)drx, (unsigned)dry);
+        }
+    }
+}
+
+#endif /* DEMO_LCD */
+
