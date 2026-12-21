@@ -659,6 +659,7 @@ int main(void)
 #include "systick.h"
 #include "dht11.h"
 #include "bsp_touch.h"
+#include "mpu6050.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -749,28 +750,30 @@ static void LCD_UI_DrawStatic(void)
     /* 图腾下方金色分隔线 */
     LCD_Fill(12, 124, 216, 2, UI_LINE);
 
-    /* 三个数据项的标签（8x16，金橙色） */
+    /* 四个数据项的标签（8x16，金橙色）：数值用 16x32 大字体，标签纵向居中 */
     LCD_SetFont(&LCD_Font8x16);
     LCD_SetColors(UI_LABEL, UI_BG);
-    LCD_DrawString(16, 142, "Temp :");
-    LCD_DrawString(16, 178, "Humi :");
-    LCD_DrawString(16, 214, "Run  :");
+    LCD_DrawString(16, 140, "Temp :");
+    LCD_DrawString(16, 176, "Humi :");
+    LCD_DrawString(16, 212, "Steps:");
+    LCD_DrawString(16, 248, "Run  :");
 
     /* About 按钮（右下角） */
     UI_DrawButton(BTN_ABOUT_X, BTN_ABOUT_Y, BTN_ABOUT_W, BTN_ABOUT_H,
                   UI_BTN_BG, "About");
 }
 
-/* 刷新会变化的部分：温湿度、运行时间、底部状态行 */
-static void LCD_UI_DrawValues(uint8_t dht_ok, const DHT11_Data *dht, uint32_t sec)
+/* 刷新会变化的部分：温湿度、步数、运行时间 */
+static void LCD_UI_DrawValues(uint8_t dht_ok, uint8_t mpu_ok,
+                              const DHT11_Data *dht, uint32_t steps, uint32_t sec)
 {
     char buf[32];
 
     /* 每次先清掉数值区域，避免旧内容残留 */
-    LCD_Fill(72, 138, 156, 32, UI_BG);   /* 温度数值 */
-    LCD_Fill(72, 174, 156, 32, UI_BG);   /* 湿度数值 */
-    LCD_Fill(72, 210, 156, 32, UI_BG);   /* 运行时间数值 */
-    LCD_Fill(16, 246, 200, 16, UI_BG);   /* 状态行（留出右下角按钮） */
+    LCD_Fill(80, 132, 148, 32, UI_BG);   /* 温度数值 */
+    LCD_Fill(80, 168, 148, 32, UI_BG);   /* 湿度数值 */
+    LCD_Fill(80, 204, 148, 32, UI_BG);   /* 步数数值 */
+    LCD_Fill(80, 246, 148, 16, UI_BG);   /* 运行时间数值（8x16） */
 
     /* 温度（16x32，三位补零，金色数值+单位） */
     LCD_SetFont(&LCD_Font16x32);
@@ -779,7 +782,7 @@ static void LCD_UI_DrawValues(uint8_t dht_ok, const DHT11_Data *dht, uint32_t se
         snprintf(buf, sizeof(buf), "%03u C", (unsigned)dht->temp_int);
     else
         strcpy(buf, "--- C");
-    LCD_DrawString(72, 138, buf);
+    LCD_DrawString(80, 132, buf);
 
     /* 湿度（16x32，三位补零，金色） */
     LCD_SetColors(UI_YELLOW, UI_BG);
@@ -787,17 +790,18 @@ static void LCD_UI_DrawValues(uint8_t dht_ok, const DHT11_Data *dht, uint32_t se
         snprintf(buf, sizeof(buf), "%03u %%", (unsigned)dht->hum_int);
     else
         strcpy(buf, "--- %");
-    LCD_DrawString(72, 174, buf);
+    LCD_DrawString(80, 168, buf);
 
-    /* 运行时间（16x32，六位补零，金色） */
-    LCD_SetColors(UI_YELLOW, UI_BG);
-    snprintf(buf, sizeof(buf), "%06lu s", (unsigned long)sec);
-    LCD_DrawString(72, 210, buf);
+    /* 步数（16x32，金色，最多 6 位） */
+    LCD_SetColors(UI_GREEN, UI_BG);
+    snprintf(buf, sizeof(buf), "%lu", (unsigned long)steps);
+    LCD_DrawString(80, 204, buf);
 
-    /* 底部状态行（8x16）：传感器状态 */
+    /* 运行时间（8x16，金色，六位补零） */
     LCD_SetFont(&LCD_Font8x16);
-    LCD_SetColors(dht_ok ? UI_GREEN : UI_YELLOW, UI_BG);
-    LCD_DrawString(16, 246, dht_ok ? "Sensor Ok" : "Sensor No Signal");
+    LCD_SetColors(UI_MUTED, UI_BG);
+    snprintf(buf, sizeof(buf), "%06lu s", (unsigned long)sec);
+    LCD_DrawString(80, 248, buf);
 }
 
 /*====================== About 界面 ======================*/
@@ -872,8 +876,11 @@ int main(void)
 {
     DHT11_Data dht = {0};
     uint8_t  dht_ok = 0;
+    MPU6050_Step step = {0};
     uint32_t t_ui = 0;
     uint32_t t_dht = 0;
+    uint32_t t_step = 0;
+    uint32_t t_step_dbg = 0;
     uint32_t now;
 
     uint8_t        ui_state = UI_STATE_MAIN;
@@ -883,7 +890,11 @@ int main(void)
 
     SysTick_Init();
     USART1_Init(115200);
-    printf("\r\n=== Smart Band Step1: LCD + Touch ===\r\n");
+    printf("\r\n=== Smart Band: LCD + Touch + MPU6050 Pedometer ===\r\n");
+
+    /* 诊断：打印实际系统时钟，确认时钟配置正确（应为 72000000） */
+    printf("[CLK] SystemCoreClock = %lu Hz\r\n",
+           (unsigned long)SystemCoreClock);
 
     /* 1. 点亮屏幕 + 初始化触摸 */
     LCD_Init();
@@ -892,13 +903,42 @@ int main(void)
            (unsigned long)LCD_ReadID(), LCD_GetChipName(),
            LCD_GetWidth(), LCD_GetHeight(), LCD_SCAN_MODE_DEFAULT);
 
-    /* 2. 进入主界面 */
+    /* 2. 初始化传感器 */
     DHT11_Init();
+
+    /* 总线扫描：探测 I2C 上所有器件地址，判断硬件连接 */
+    {
+        char scanbuf[256];
+        uint8_t n = MPU6050_ScanBus(scanbuf, sizeof(scanbuf));
+        printf("[SCAN] found=%u : %s\r\n", (unsigned)n, scanbuf);
+    }
+
+    step.inited = (MPU6050_Init() == 0) ? 1 : 0;
+    printf("MPU6050 WHO_AM_I = 0x%02X %s\r\n",
+           (unsigned)MPU6050_ReadID(),
+           step.inited ? "(init OK)" : "(init FAIL - accel data abnormal)");
+
+    /* 诊断：连续读 10 次 WHO_AM_I，看 I2C 通信是否稳定（应全为 68） */
+    {
+        uint8_t ids[10];
+        int i;
+        for (i = 0; i < 10; i++)
+        {
+            ids[i] = MPU6050_ReadID();
+            delay_ms(5);
+        }
+        printf("[ID]");
+        for (i = 0; i < 10; i++)
+            printf(" %02X", (unsigned)ids[i]);
+        printf("\r\n");
+    }
+
+    /* 3. 进入主界面 */
     LCD_UI_DrawStatic();
-    LCD_UI_DrawValues(0, &dht, 0);
+    LCD_UI_DrawValues(0, step.inited, &dht, 0, 0);
     delay_ms(1500);
 
-    /* 3. 主循环 */
+    /* 4. 主循环 */
     while (1)
     {
         now = millis();
@@ -911,11 +951,42 @@ int main(void)
             rc = DHT11_Read(&dht);
             dht_ok = (rc == 0) ? 1 : 0;
             if (dht_ok)
-                printf("[%lus] Temp=%uC Humi=%u%%\r\n",
-                       (unsigned long)(now / 1000), dht.temp_int, dht.hum_int);
+                printf("[%lus] Temp=%uC Humi=%u%% Steps=%lu\r\n",
+                       (unsigned long)(now / 1000), dht.temp_int, dht.hum_int,
+                       (unsigned long)step.steps);
             else
                 printf("[%lus] DHT11 err=%u (1=no ack 2=timeout 3=badsum 4=allzero)\r\n",
                        (unsigned long)(now / 1000), (unsigned)rc);
+        }
+
+        /* 计步采样：每 40ms 采一次加速度，做步态检测 */
+        if (step.inited && (t_step == 0 || (uint32_t)(now - t_step) >= 40))
+        {
+            t_step = now;
+            if (MPU6050_StepUpdate(&step) != 0)
+            {
+                /* 连续失败可在此告警，这里保持静默避免刷屏 */
+            }
+        }
+
+        /* 调试：每 2 秒打印一次加速度原始值 + WHO_AM_I，判断 I2C 是否稳定 */
+        if (t_step_dbg == 0 || (uint32_t)(now - t_step_dbg) >= 2000)
+        {
+            int16_t ax, ay, az;
+            uint8_t id;
+            t_step_dbg = now;
+            id = MPU6050_ReadID();
+            if (MPU6050_ReadAccel(&ax, &ay, &az) == 0)
+            {
+                printf("[ACC] id=%02X ax=%d ay=%d az=%d  steps=%lu\r\n",
+                       (unsigned)id, (int)ax, (int)ay, (int)az,
+                       (unsigned long)step.steps);
+            }
+            else
+            {
+                printf("[ACC] id=%02X I2C read FAIL (check MPU6050 wiring)\r\n",
+                       (unsigned)id);
+            }
         }
 
         /* 界面刷新：主界面每 1 秒，About 界面每 200ms 刷新触摸诊断 */
@@ -924,7 +995,7 @@ int main(void)
             if (t_ui == 0 || (uint32_t)(now - t_ui) >= 1000)
             {
                 t_ui = now;
-                LCD_UI_DrawValues(dht_ok, &dht, now / 1000);
+                LCD_UI_DrawValues(dht_ok, step.inited, &dht, step.steps, now / 1000);
             }
         }
 
@@ -958,7 +1029,7 @@ int main(void)
                     ui_state = UI_STATE_MAIN;
                     Touch_ResetPressState();   /* 切回主界面同样复位 */
                     LCD_UI_DrawStatic();
-                    LCD_UI_DrawValues(dht_ok, &dht, now / 1000);
+                    LCD_UI_DrawValues(dht_ok, step.inited, &dht, step.steps, now / 1000);
                     printf("<- Back to main\r\n");
                 }
             }
@@ -975,7 +1046,7 @@ int main(void)
                     ui_state = UI_STATE_MAIN;
                     Touch_ResetPressState();
                     LCD_UI_DrawStatic();
-                    LCD_UI_DrawValues(dht_ok, &dht, now / 1000);
+                    LCD_UI_DrawValues(dht_ok, step.inited, &dht, step.steps, now / 1000);
                     printf("<- Back to main (held)\r\n");
                 }
             }
